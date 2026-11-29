@@ -8,10 +8,11 @@
 //
 // Safety: before copying, it checks that entry.png really is a 1024x1024
 // PNG (magic bytes + IHDR dimensions + a well-formed chunk chain carrying
-// at least one IDAT chunk + the IEND trailer) and that its sha256 is
-// exactly the hash of the approved image. After copying, it reads the
-// output back and checks the hash again, so a truncated or altered copy
-// can never reach the judge.
+// at least one IDAT chunk + the IEND trailer, every chunk's CRC-32
+// verified, and the file no bigger than the 1 MiB competition cap) and
+// that its sha256 is exactly the hash of the approved image. After
+// copying, it reads the output back and checks the hash again, so a
+// truncated or altered copy can never reach the judge.
 //
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
@@ -40,6 +41,30 @@ function sha256Hex(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
+// CRC-32/ISO-HDLC table (reflected polynomial 0xEDB88320), built once
+// at module load. PNG stores one CRC per chunk over the chunk-type bytes
+// plus the chunk data, so a flipped bit anywhere inside a chunk is caught
+// here even before the sha256 check runs.
+const CRC32_TABLE: Uint32Array = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(bytes: Buffer): number {
+  let crc = 0xffffffff;
+  for (const byte of bytes) {
+    crc = CRC32_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
 // Walk a PNG's chunk chain and confirm it is well formed: every chunk
 // ends inside the file, at least one IDAT chunk carries image data, and
 // IEND is the last chunk with nothing after it. Returns true when the
@@ -52,6 +77,17 @@ function checkChunkChain(bytes: Buffer): boolean {
     const type = bytes.subarray(offset + 4, offset + 8).toString('ascii');
     if (offset + 12 + length > bytes.length) {
       throw new Error(`entry.png chunk ${type} runs past the end of the file`);
+    }
+    // Verify this chunk's CRC-32 over its type bytes + data. The stored
+    // CRC sits in the 4 bytes right after the data (big-endian); a
+    // mismatch means the chunk was altered in transit even if its length
+    // and position still look plausible.
+    const storedCrc = bytes.readUInt32BE(offset + 8 + length);
+    const computedCrc = crc32(bytes.subarray(offset + 4, offset + 8 + length));
+    if (storedCrc !== computedCrc) {
+      throw new Error(
+        `entry.png chunk ${type} fails its CRC-32 check (stored ${storedCrc.toString(16)}, computed ${computedCrc.toString(16)})`,
+      );
     }
     if (type === 'IDAT') seenIdat = true;
     if (type === 'IEND') {
@@ -75,6 +111,13 @@ function readApprovedImage(): Buffer {
   const here = dirname(fileURLToPath(import.meta.url));
   const bytes = readFileSync(join(here, 'entry.png'));
 
+  // The competition caps the entry at 1 MiB. A file bigger than that is
+  // not the approved image, whatever its bytes look like.
+  if (bytes.length > 1048576) {
+    throw new Error(
+      `entry.png is ${bytes.length} bytes, over the 1 MiB cap of 1048576`,
+    );
+  }
   if (bytes.length < 24 || !bytes.subarray(0, 8).equals(PNG_MAGIC)) {
     throw new Error('entry.png is not a PNG file');
   }
